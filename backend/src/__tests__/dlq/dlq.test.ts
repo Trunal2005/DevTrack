@@ -4,8 +4,23 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import type { AddressInfo } from 'node:net';
 import type { Job, Worker } from 'bullmq';
 
-const state = vi.hoisted(() => ({ queues: new Map<string, any>(), failAdd: false, audit: vi.fn() }));
-vi.mock('../../shared/redis/client.js', () => ({ getRedisClient: () => ({}) }));
+const state = vi.hoisted(() => ({ queues: new Map<string, any>(), failAdd: false, audit: vi.fn(), redisStore: new Map<string, string>() }));
+vi.mock('../../shared/redis/client.js', () => ({
+  getRedisClient: () => ({
+    set: async (key: string, val: string, _px: string, _ttl: number, _nx: string) => {
+      if (state.redisStore.has(key)) return null;
+      state.redisStore.set(key, val);
+      return 'OK';
+    },
+    eval: async (_lua: string, _n: number, key: string, token: string) => {
+      if (state.redisStore.get(key) === token) {
+        state.redisStore.delete(key);
+        return 1;
+      }
+      return 0;
+    },
+  }),
+}));
 vi.mock('../../shared/redis/index.js', () => ({ getRedisClient: () => ({}) }));
 vi.mock('../../shared/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock('../../middleware/auth.js', () => ({
@@ -174,5 +189,25 @@ describe('admin HTTP routes using captured dead letters', () => {
     const next = await capture({ ...job(), id: 'next' } as Job);
     expect((await fetch(`${base}/${next.id}?queue=${queue}`, { method: 'DELETE', headers })).status).toBe(200);
     expect(await dlqService.list(queue)).toEqual([]);
+  });
+
+  it('bulkReplay scans past non-recoverable entries to replay recoverable jobs and uses token-verified locks', async () => {
+    // Capture 2 non-recoverable validation failures followed by 1 recoverable network failure
+    await capture({ ...job(1, 3), id: 'bad-1' } as Job, new NonRetryableError('invalid schema'));
+    await capture({ ...job(1, 3), id: 'bad-2' } as Job, new NonRetryableError('validation failed'));
+    await capture({ ...job(3, 3), id: 'good-1' } as Job, new Error('network timeout'));
+
+    const res = await dlqService.bulkReplay(queue, 1);
+    expect(res).toEqual({ succeeded: 1, failed: 0 });
+    expect((await dlqService.list(queue)).map(e => e.originalJobId)).toEqual(['bad-1', 'bad-2']);
+
+    // Token-verified lock release must not delete another owner's lock
+    state.redisStore.clear();
+    const t1 = await dlqService.acquireLock('dlq-op');
+    expect(t1).toEqual(expect.any(String));
+    // Simulate TTL expiry and new owner acquiring the lock
+    state.redisStore.set('lock:dlq-op', 'owner-2-token');
+    expect(await dlqService.releaseLock('dlq-op', t1!)).toBe(false);
+    expect(state.redisStore.get('lock:dlq-op')).toBe('owner-2-token');
   });
 });

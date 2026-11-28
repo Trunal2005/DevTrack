@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Queue, Job, Worker, UnrecoverableError, type JobsOptions, type WorkerOptions } from 'bullmq';
 import { getRedisClient } from '../redis/client.js';
 import { logger } from '../logger.js';
@@ -67,10 +67,16 @@ class DlqManager {
     if (!job) throw new DlqNotFoundError();
     const data = job.data;
     const { getOrCreateQueue } = await import('./queueFactory.js');
-    // Deterministic replay IDs coalesce simultaneous admin requests. Preserve
-    // the processor's job name and retry policy, never its old dedup/repeat ID.
-    await getOrCreateQueue(this.parentQueue).add(data.originalJobName || 'replay', data.jobData, {
-      ...data.originalOptions, jobId: `dlq-replay-${id}`,
+    // Deterministic replay IDs coalesce simultaneous admin requests. Remove any prior
+    // terminal (completed/failed) replay job with the same ID so a subsequent replay isn't dropped.
+    const parentQueue = getOrCreateQueue(this.parentQueue);
+    const replayJobId = `dlq-replay-${id}`;
+    const priorReplay = await parentQueue.getJob(replayJobId);
+    if (priorReplay && typeof priorReplay.isCompleted === 'function' && ((await priorReplay.isCompleted()) || (await priorReplay.isFailed()))) {
+      await priorReplay.remove();
+    }
+    await parentQueue.add(data.originalJobName || 'replay', data.jobData, {
+      ...data.originalOptions, jobId: replayJobId,
     });
     try {
       const { DeadLetterJob } = await import('../../db/models/deadLetterJob.model.js');
@@ -173,6 +179,9 @@ export function createDlqWorker<T = any>(
   return worker;
 }
 
+const RELEASE_DLQ_LOCK_LUA = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`;
+const heldLockTokens = new Map<string, string>();
+
 export const dlqService = {
   async quarantineJob(queue: string, job: Job, reason: string, attempts: number, maxAttempts: number, error?: Error) {
     return getDlqManager(queue).addFailedJob(job, reason, attempts, maxAttempts, error);
@@ -181,13 +190,32 @@ export const dlqService = {
   async remove(queue: string, id: string) { await getDlqManager(queue).remove(id); },
   async list(queue: string, start = 0, end = 49) { return getDlqManager(queue).list(start, end); },
   async bulkReplay(queue: string, limit = 10) {
-    const entries = await getDlqManager(queue).list(0, limit - 1);
+    const manager = getDlqManager(queue);
+    const pageSize = Math.max(limit, 50);
+    let offset = 0;
     let succeeded = 0;
     let failed = 0;
-    for (const entry of entries) {
-      if (!entry.recoverable) continue;
-      try { await getDlqManager(queue).replayJob(entry.id); succeeded++; }
-      catch (err) { failed++; logger.warn('[dlq] Replay failed', { queue, id: entry.id, error: String(err) }); }
+
+    while (succeeded + failed < limit) {
+      const entries = await manager.list(offset, offset + pageSize - 1);
+      if (entries.length === 0) break;
+
+      let removedOnPage = 0;
+      for (const entry of entries) {
+        if (succeeded + failed >= limit) break;
+        if (!entry.recoverable) continue;
+        try {
+          await manager.replayJob(entry.id);
+          succeeded++;
+          removedOnPage++;
+        } catch (err) {
+          failed++;
+          logger.warn('[dlq] Replay failed', { queue, id: entry.id, error: String(err) });
+        }
+      }
+
+      if (entries.length < pageSize) break;
+      offset += entries.length - removedOnPage;
     }
     return { succeeded, failed };
   },
@@ -209,9 +237,19 @@ export const dlqService = {
     await Promise.all([...managers.values()].map(manager => manager.close()));
     managers.clear();
   },
-  async acquireLock(key: string, ttlMs = 10000) {
-    return await getRedisClient().set(`lock:${key}`, '1', 'PX', ttlMs, 'NX') === 'OK';
+  async acquireLock(key: string, ttlMs = 10000): Promise<string | null> {
+    const token = randomUUID();
+    const ok = await getRedisClient().set(`lock:${key}`, token, 'PX', ttlMs, 'NX') === 'OK';
+    if (!ok) return null;
+    heldLockTokens.set(key, token);
+    return token;
   },
-  async releaseLock(key: string) { await getRedisClient().del(`lock:${key}`); },
+  async releaseLock(key: string, token?: string): Promise<boolean> {
+    const effectiveToken = token ?? heldLockTokens.get(key);
+    if (!effectiveToken) return false;
+    heldLockTokens.delete(key);
+    const deleted = await getRedisClient().eval(RELEASE_DLQ_LOCK_LUA, 1, `lock:${key}`, effectiveToken);
+    return Number(deleted) > 0;
+  },
 };
 export default dlqService;
