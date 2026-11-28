@@ -258,5 +258,35 @@ describe('DSA Rolling Logic', () => {
       expect(missingUserHeatmap).toHaveLength(365);
       expect(missingUserHeatmap[missingUserHeatmap.length - 1].date).toBe('2026-05-01');
     });
+
+    it('buckets LeetCode Unix timestamp calendar entries in the user timezone instead of UTC', async () => {
+      // 2026-05-01T21:00:00Z is 2026-05-02T02:30:00+05:30 in Asia/Kolkata
+      const tsSec = Math.floor(Date.parse('2026-05-01T21:00:00.000Z') / 1000);
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-05-01T21:00:00.000Z') });
+
+      const user = await User.create({
+        clerkId: 'clerk_lc_tz',
+        email: 'lctz@example.com',
+        username: 'lctz',
+        displayName: 'LC TZ',
+        timezone: 'Asia/Kolkata',
+      });
+      await PlatformStats.create({
+        userId: user._id,
+        platformName: 'leetcode',
+        username: 'lctz_lc',
+        rawData: { submissionCalendar: JSON.stringify({ [String(tsSec)]: 3 }) },
+      });
+
+      const istHeatmap = await generateRollingHeatmap(user._id.toString());
+      expect(istHeatmap[istHeatmap.length - 1]).toEqual({ date: '2026-05-02', count: 3 });
+
+      expect(parseLeetCodeCalendar({ submissionCalendar: { [String(tsSec)]: 2 } }, 'Asia/Kolkata')).toEqual({
+        '2026-05-02': 2,
+      });
+      expect(parseLeetCodeCalendar({ submissionCalendar: { [String(tsSec)]: 2 } }, 'UTC')).toEqual({
+        '2026-05-01': 2,
+      });
+    });
   });
 });
